@@ -1,0 +1,61 @@
+{
+  "workspace_id": "default",
+  "documents": [
+    {
+      "filename": "leave_policy.md",
+      "markdown": "# Policy\n\n## Leave\n\n### Sick Leave\n\nEmployees receive 10 paid sick leave days per calendar year. Sick leave can be used for personal illness, medical appointments, or caring for an immediate family member. A medical certificate is required for absences longer than three consecutive days.\n\n### Annual Leave\n\nFull-time employees accrue 20 days of annual leave per year. Up to 5 unused annual leave days may be carried over into the next calendar year. Carry-over days must be used by 31 March.\n\n### Parental Leave\n\nPrimary caregivers receive 16 weeks of paid parental leave. Secondary caregivers receive 6 weeks of paid leave. Parental leave must be taken within 12 months of the child's birth or adoption.\n\n## Working Hours\n\nCore working hours are 10:00 to 16:00 local time. Employees may agree flexible start and finish times with their manager, provided they work 40 hours per week.\n"
+    },
+    {
+      "filename": "it_security.md",
+      "markdown": "# IT Security\n\n## Passwords\n\nPasswords must be at least 14 characters long and include a mix of letters, numbers, and symbols. Passwords must be rotated every 90 days. Reusing any of the previous five passwords is prohibited. Multi-factor authentication is mandatory for all employees.\n\n## Devices\n\nCompany laptops are encrypted at rest and must run the approved endpoint protection agent. Personal devices may access email only through the managed mobile application. Lost or stolen devices must be reported to the IT service desk within one hour.\n\n## Onboarding\n\n### Access\n\nNew team members should email it@company.com with their start date and department. Accounts and building access are provisioned within 24 hours of the first day. Managers must approve any elevated access requests in the access portal.\n\n## Incident Response\n\nSuspected phishing emails must be reported using the Report Phishing button. Security incidents are triaged within 30 minutes during business hours and within two hours outside business hours.\n"
+    },
+    {
+      "filename": "expense_policy.md",
+      "markdown": "# Finance\n\n## Expenses\n\n### Travel\n\nEconomy class is required for flights under six hours. Business class requires director approval. Hotel bookings should not exceed 250 USD per night in major cities. Meals are reimbursed up to 75 USD per day while travelling on company business.\n\n### Reimbursement\n\nExpense claims must be submitted within 30 days of the expense date. Receipts are required for all claims over 25 USD. Reimbursements are paid with the next payroll cycle after approval.\n\n| Category | Limit |\n| --- | --- |\n| Hotel | 250 USD/night |\n| Meals | 75 USD/day |\n| Taxi | 60 USD/trip |\n\n## Procurement\n\nPurchases above 5,000 USD require a competitive quote from at least two vendors. Software purchases must pass a security review before a contract is signed.\n"
+    }
+  ],
+  "cases": [
+    {
+      "question": "How many paid sick leave days do employees get?",
+      "relevant_sections": ["Policy > Leave > Sick Leave"],
+      "relevant_keywords": ["10 paid sick leave days"],
+      "num_relevant": 1
+    },
+    {
+      "question": "How often must passwords be rotated?",
+      "relevant_sections": ["IT Security > Passwords"],
+      "relevant_keywords": ["rotated every 90 days"],
+      "num_relevant": 1
+    },
+    {
+      "question": "How do new employees get IT access on their first day?",
+      "relevant_sections": ["IT Security > Onboarding > Access"],
+      "relevant_keywords": ["provisioned within 24 hours"],
+      "num_relevant": 1
+    },
+    {
+      "question": "What is the daily meal reimbursement limit while travelling?",
+      "relevant_sections": ["Finance > Expenses > Travel"],
+      "relevant_keywords": ["75 USD per day"],
+      "num_relevant": 1
+    },
+    {
+      "question": "Can unused annual leave be carried over to next year?",
+      "relevant_sections": ["Policy > Leave > Annual Leave"],
+      "relevant_keywords": ["5 unused annual leave days"],
+      "num_relevant": 1
+    },
+    {
+      "question": "What is the maximum hotel rate for business travel?",
+      "relevant_sections": ["Finance > Expenses > Travel"],
+      "relevant_keywords": ["250 USD per night"],
+      "num_relevant": 1
+    },
+    {
+      "question": "What should I do if I lose my company laptop?",
+      "relevant_sections": ["IT Security > Devices"],
+      "relevant_keywords": ["reported to the IT service desk within one hour"],
+      "num_relevant": 1
+    }
+  ]
+}

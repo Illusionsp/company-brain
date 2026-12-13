@@ -1,82 +1,118 @@
-import streamlit as st
-import asyncio
-import os
-from pathlib import Path
-from config import settings
-from ingestion.chunker import chunk_text, extract_text_from_pdf
-from ingestion.embedder import embed_texts
-from retrieval.vector_store import (
-    init_store, store_chunks, hybrid_search,
-    list_documents, delete_document, get_stats,
-    save_feedback, get_top_questions
-)
-from retrieval.reranker import rerank
-from retrieval.rag_pipeline import generate_answer, clear_session
+"""Streamlit dashboard for the Company Brain knowledge base."""
 
-"""
-Streamlit user interface for the Company Brain knowledge base.
-Provides document uploading, semantic search interaction, and pipeline visualization.
-"""
-st.set_page_config(page_title="Company Brain", page_icon="🧠", layout="wide")
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import streamlit as st
+
+from config import settings
+from ingestion.chunker import chunk_markdown_document
+from ingestion.embedder import embed_texts
+from ingestion.parser import parse_document
+from retrieval.cache import get_cache
+from retrieval.rag_pipeline import (
+    NO_CONTEXT_ANSWER,
+    clear_session,
+    generate_answer_with_usage,
+)
+from retrieval.reranker import is_confident, rerank_with_metadata
+from retrieval.vector_store import (
+    get_stats,
+    get_store,
+    get_top_questions,
+    list_documents,
+)
+
+st.set_page_config(page_title=settings.APP_TITLE, page_icon="🧠", layout="wide")
+
+WORKSPACE = settings.WORKSPACE_ID
+
 
 @st.cache_resource
 def setup_environment():
     Path("data").mkdir(exist_ok=True)
     Path("logs").mkdir(exist_ok=True)
-    init_store()
+    get_store().ensure_collection()
 
-setup_environment()
 
-# Ensure we have a session ID
+try:
+    setup_environment()
+except Exception as exc:  # pragma: no cover - infrastructure guard
+    st.error(f"Could not initialise Qdrant: {exc}")
+
 if "session_id" not in st.session_state:
     st.session_state.session_id = "streamlit_session"
-
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+
+def ingest_upload(uploaded_file) -> None:
+    data = uploaded_file.read()
+    parsed = parse_document(uploaded_file.name, data)
+    store = get_store()
+
+    if store.get_document_hash(parsed.doc_name, WORKSPACE) == parsed.doc_id:
+        st.info(f"'{parsed.doc_name}' is already indexed (SHA-256 match).")
+        return
+
+    chunks = chunk_markdown_document(
+        parsed.markdown,
+        parsed.doc_name,
+        max_chars=settings.MAX_CHARS,
+        overlap=settings.CHUNK_OVERLAP,
+        doc_id=parsed.doc_id,
+    )
+    if not chunks:
+        st.error("No extractable text found.")
+        return
+
+    embeddings = asyncio.run(embed_texts([chunk.content for chunk in chunks]))
+    store.upsert_chunks(
+        chunks,
+        embeddings,
+        doc_id=parsed.doc_id,
+        filename=parsed.doc_name,
+        workspace_id=WORKSPACE,
+    )
+    get_cache().bump_corpus_version(WORKSPACE)
+    st.success(f"'{parsed.doc_name}' indexed successfully ({len(chunks)} chunks)")
+
+
 with st.sidebar:
     st.title("🧠 Company Brain")
-    st.write("Upload your SOPs, policies, manuals and FAQs — your team asks questions, AI answers instantly.")
-    
+    st.write("Upload SOPs, policies, manuals and FAQs — ask grounded questions.")
+
     st.header("📄 Upload Document")
-    uploaded_file = st.file_uploader("Upload PDF, TXT, or MD", type=["pdf", "txt", "md"])
-    if uploaded_file:
-        with st.spinner("Processing document..."):
-            fname = uploaded_file.name
-            ext = Path(fname).suffix.lower()
-            content = uploaded_file.read()
-            
-            if content:
-                text = extract_text_from_pdf(content) if ext == ".pdf" else content.decode("utf-8", "ignore")
-                doc_name = Path(fname).stem
-                chunks = chunk_text(text, doc_name, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
-                
-                if chunks:
-                    embs = asyncio.run(embed_texts([c.content for c in chunks]))
-                    store_chunks(chunks, embs)
-                    st.success(f"'{doc_name}' indexed successfully! ({len(chunks)} chunks)")
-                else:
-                    st.error("No extractable text found.")
+    uploaded = st.file_uploader("Upload PDF, TXT, or MD", type=["pdf", "txt", "md"])
+    if uploaded:
+        with st.spinner("Parsing and indexing document..."):
+            try:
+                ingest_upload(uploaded)
+            except Exception as exc:
+                st.error(f"Ingestion failed: {exc}")
 
     st.header("📚 Knowledge Base")
-    docs = list_documents()
-    if docs:
-        for d in docs:
+    documents = list_documents(WORKSPACE)
+    if documents:
+        for document in documents:
             col1, col2 = st.columns([3, 1])
             with col1:
-                st.write(f"**{d['doc_name']}** ({d['chunks']} chunks)")
+                st.write(f"**{document['doc_name']}** ({document['chunks']} chunks)")
             with col2:
-                if st.button("🗑️", key=f"del_{d['doc_name']}", help="Delete Document"):
-                    delete_document(d['doc_name'])
+                if st.button("🗑️", key=f"del_{document['doc_name']}"):
+                    get_store().delete_document(document["doc_name"], WORKSPACE)
+                    get_cache().bump_corpus_version(WORKSPACE)
                     st.rerun()
     else:
         st.info("No documents uploaded yet.")
-        
+
     st.header("📊 Stats")
-    stats = get_stats()
+    stats = get_stats(WORKSPACE)
     st.metric("Total Documents", stats["total_documents"])
     st.metric("Knowledge Chunks", stats["total_chunks"])
-    
+
     if st.button("Clear Conversation"):
         clear_session(st.session_state.session_id)
         st.session_state.messages = []
@@ -84,57 +120,90 @@ with st.sidebar:
 
 st.title("💬 Ask a Question")
 
-# Display chat messages
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        if "sources" in msg and msg["sources"]:
-            st.caption(f"**Sources:** {', '.join(msg['sources'])}")
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+        if message.get("sources"):
+            st.caption(f"**Sources:** {', '.join(message['sources'])}")
 
-# Chat input
 if prompt := st.chat_input("What is our refund policy?"):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    stats = get_stats()
-    if stats["total_chunks"] == 0:
-        st.error("No documents indexed. Upload a document first.")
-    else:
-        with st.chat_message("assistant"):
-            with st.spinner("Searching documents & reranking..."):
-                # Embed query
-                q_embs = asyncio.run(embed_texts([prompt]))
-                q_vec = q_embs[0]
-                
-                # Hybrid Search
-                candidates = hybrid_search(prompt, q_vec, top_k=settings.INITIAL_TOP_K)
-                
-                if not candidates:
-                    answer = "I couldn't find relevant information in the documents."
-                    sources = []
-                    used_chunks = []
-                else:
-                    # Rerank
-                    reranked = rerank(prompt, candidates, top_k=4)
-                    sources = list(dict.fromkeys(r.doc_name for r in reranked))
-                    used_chunks = reranked
-                    
-                    # Generate Answer
-                    answer = asyncio.run(generate_answer(prompt, reranked, st.session_state.session_id))
-            
-            st.markdown(answer)
-            if sources:
-                st.caption(f"**Sources:** {', '.join(sources)}")
-                
-            with st.expander("Pipeline Trace (Exact Chunks Used)"):
-                for i, c in enumerate(used_chunks):
-                    st.write(f"**Chunk {i+1} from `{c.doc_name}`**")
-                    st.write(f"*Semantic: {c.semantic_score:.3f} | BM25: {c.bm25_score:.3f} | Hybrid: {c.hybrid_score:.3f} | Rerank: {c.rerank_score:.3f}*")
-                    st.info(c.content)
+    with st.chat_message("assistant"):
+        with st.spinner("Retrieving, reranking and generating..."):
+            try:
+                query_embedding = get_cache().get_query_embedding(WORKSPACE, prompt)
+                if query_embedding is None:
+                    query_embedding = asyncio.run(embed_texts([prompt]))[0]
+                    get_cache().set_query_embedding(WORKSPACE, prompt, query_embedding)
 
-        st.session_state.messages.append({
-            "role": "assistant", 
-            "content": answer,
-            "sources": sources
-        })
+                candidates = get_store().hybrid_search(
+                    prompt,
+                    query_embedding,
+                    top_k=settings.INITIAL_TOP_K,
+                    workspace_id=WORKSPACE,
+                )
+                if not candidates:
+                    answer = NO_CONTEXT_ANSWER
+                    sources: list[str] = []
+                    chunks = []
+                else:
+                    outcome = rerank_with_metadata(
+                        prompt,
+                        candidates,
+                        top_k=settings.FINAL_TOP_K,
+                    )
+                    if outcome.used_cross_encoder and not is_confident(outcome.top_score):
+                        answer = NO_CONTEXT_ANSWER
+                        sources = []
+                        chunks = []
+                    else:
+                        generation = asyncio.run(
+                            generate_answer_with_usage(
+                                prompt,
+                                outcome.results,
+                                st.session_state.session_id,
+                            )
+                        )
+                        answer = generation.answer
+                        sources = list(
+                            dict.fromkeys(
+                                chunk.filename or chunk.doc_name
+                                for chunk in outcome.results
+                            )
+                        )
+                        chunks = outcome.results
+
+                st.markdown(answer)
+                if sources:
+                    st.caption(f"**Sources:** {', '.join(sources)}")
+
+                if chunks:
+                    with st.expander("Pipeline Trace (exact chunks used)"):
+                        for index, chunk in enumerate(chunks):
+                            st.write(
+                                f"**Chunk {index + 1} from `{chunk.filename or chunk.doc_name}`**"
+                            )
+                            st.write(
+                                f"*Section: {chunk.section_path or '—'} | "
+                                f"Semantic: {chunk.semantic_score:.3f} | "
+                                f"BM25: {chunk.bm25_score:.3f} | "
+                                f"Hybrid: {chunk.hybrid_score:.3f} | "
+                                f"Rerank: {chunk.rerank_score:.3f}*"
+                            )
+                            st.info(chunk.content)
+            except Exception as exc:
+                answer = f"Request failed: {exc}"
+                sources = []
+                st.error(answer)
+
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": sources}
+    )
+
+with st.sidebar:
+    st.header("🔥 Most Asked")
+    for item in get_top_questions(5):
+        st.caption(f"{item['question'][:50]} — {item['count']}×")

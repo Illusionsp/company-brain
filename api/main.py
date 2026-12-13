@@ -1,183 +1,633 @@
-"""
-Core FastAPI application for the Company Brain RAG system.
-Handles document ingestion, vector retrieval, and chat endpoints.
+"""FastAPI application for the Company Brain RAG system.
+
+Pipeline: Redis lookups → batched query embedding → Qdrant hybrid retrieval →
+cross-encoder reranking → confidence guardrail → grounded LLM answer.  Every
+query emits a JSONL trace and the ``/metrics`` endpoint exposes operational
+aggregates.
 """
 
-import logging, os
+from __future__ import annotations
+
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import datetime
 from typing import List, Optional
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from config import settings
-from ingestion.chunker import chunk_text, extract_text_from_pdf
+from ingestion.chunker import chunk_markdown_document
 from ingestion.embedder import embed_texts
-from retrieval.vector_store import (
-    init_store, store_chunks, hybrid_search,
-    list_documents, delete_document,
-    get_stats, save_feedback, get_top_questions,
+from ingestion.parser import parse_document, parse_text, sha256_bytes
+from retrieval.cache import get_cache
+from retrieval.rag_pipeline import (
+    NO_CONTEXT_ANSWER,
+    clear_session,
+    generate_answer_with_usage,
+    session_signature,
+    session_turns,
 )
-from retrieval.reranker import rerank
-from retrieval.rag_pipeline import generate_answer, clear_session, session_turns
+from retrieval.reranker import is_confident, rerank_with_metadata
+from retrieval.vector_store import (
+    get_stats,
+    get_store,
+    get_top_questions,
+    list_documents,
+    save_feedback,
+)
+from telemetry import RAGTracer, aggregate_metrics
 
 logger = logging.getLogger(__name__)
-app    = FastAPI(title="Company Brain", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
-# ── Models ──────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Path("data").mkdir(exist_ok=True)
+    Path("logs").mkdir(exist_ok=True)
+    try:
+        get_store().ensure_collection()
+    except Exception as exc:  # pragma: no cover - depends on infrastructure
+        logger.warning("Qdrant not ready at startup: %s", exc)
+    logger.info(
+        "Company Brain | AI: %s | Embed: %s | Qdrant: %s | Redis: %s",
+        settings.ai_provider(),
+        settings.EMBEDDING_MODEL,
+        settings.QDRANT_URL,
+        settings.REDIS_URL,
+    )
+    yield
+
+
+app = FastAPI(title=settings.APP_TITLE, version="2.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+cache = get_cache()
+tracer = RAGTracer()
+
+
+# ── Request / response models ──────────────────────────────────
+
 
 class ChatRequest(BaseModel):
-    question:   str
+    question: str
     session_id: Optional[str] = "default"
-    top_k:      int = 4
+    top_k: int = settings.FINAL_TOP_K
     doc_filter: Optional[str] = None
+    workspace_id: Optional[str] = None
+
 
 class ChatResponse(BaseModel):
-    answer:      str
-    sources:     List[str]
-    used_chunks: List[dict]   # exact chunks passed to AI with all scores
-    session_id:  str
-    turns:       int
+    answer: str
+    sources: List[str]
+    used_chunks: List[dict]
+    session_id: str
+    turns: int
+    status: str = "ok"
+    cached: bool = False
+    top_rerank_score: float = 0.0
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
 
 class IngestRequest(BaseModel):
-    content:  str
+    content: str
     doc_name: str
+    workspace_id: Optional[str] = None
+
 
 class FeedbackRequest(BaseModel):
-    question:   str
-    answer:     str
-    thumbs:     str
+    question: str
+    answer: str
+    thumbs: str
     session_id: Optional[str] = ""
 
 
-# ── Startup ─────────────────────────────────────────────────
-
-@app.on_event("startup")
-async def startup():
-    Path("data").mkdir(exist_ok=True)
-    Path("logs").mkdir(exist_ok=True)
-    init_store()
-    logger.info(f"Company Brain | AI: {settings.ai_provider()} | Embed: all-MiniLM-L6-v2 (local)")
+# ── Helpers ────────────────────────────────────────────────────
 
 
-# ── Endpoints ───────────────────────────────────────────────
+def _workspace(value: Optional[str]) -> str:
+    return value or settings.WORKSPACE_ID
+
+
+def _serialize_chunks(chunks: list) -> list[dict]:
+    return [
+        {
+            "chunk_id": chunk.chunk_id,
+            "doc_name": chunk.doc_name,
+            "filename": chunk.filename,
+            "section_path": chunk.section_path,
+            "content": chunk.content,
+            "semantic_score": chunk.semantic_score,
+            "bm25_score": chunk.bm25_score,
+            "hybrid_score": chunk.hybrid_score,
+            "rerank_score": chunk.rerank_score,
+        }
+        for chunk in chunks
+    ]
+
+
+def _ingest_response(
+    *,
+    doc_name: str,
+    doc_id: str,
+    workspace: str,
+    chunks: int,
+    idempotent: bool,
+    size_bytes: int,
+) -> dict:
+    return {
+        "status": "skipped" if idempotent else "success",
+        "doc_name": doc_name,
+        "doc_id": doc_id,
+        "workspace_id": workspace,
+        "chunks": chunks,
+        "file_size": f"{size_bytes / 1024:.1f} KB",
+        "idempotent": idempotent,
+        "message": (
+            f"'{doc_name}' is already indexed (SHA-256 match); indexing skipped."
+            if idempotent
+            else f"'{doc_name}' indexed and ready to query."
+        ),
+    }
+
+
+def _trace_no_context(
+    *,
+    question: str,
+    workspace: str,
+    session: str,
+    started: float,
+    embed_ms: float,
+    qdrant_ms: float,
+    rerank_ms: float,
+    top_score: float,
+    candidates: int,
+    used_chunks: int,
+    cached: bool = False,
+) -> dict:
+    response = {
+        "answer": NO_CONTEXT_ANSWER,
+        "sources": [],
+        "used_chunks": [],
+        "session_id": session,
+        "turns": session_turns(session),
+        "status": "no_context",
+        "cached": cached,
+        "top_rerank_score": round(top_score, 4),
+        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        "cost_usd": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+    }
+    tracer.log(
+        {
+            "question": question,
+            "workspace_id": workspace,
+            "session_id": session,
+            "cache_hit": cached,
+            "embed_ms": round(embed_ms, 2),
+            "qdrant_ms": round(qdrant_ms, 2),
+            "rerank_ms": round(rerank_ms, 2),
+            "llm_ms": 0.0,
+            "total_ms": response["latency_ms"],
+            "top_rerank_score": response["top_rerank_score"],
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "cost_usd": 0.0,
+            "status": "no_context",
+            "candidates": candidates,
+            "used_chunks": used_chunks,
+        }
+    )
+    return response
+
+
+# ── Health & metrics ───────────────────────────────────────────
+
 
 @app.get("/health")
 async def health():
-    s = get_stats()
-    return {
-        "status": "ok",
+    try:
+        store = get_store()
+        qdrant_ok = store.ping()
+    except Exception:
+        qdrant_ok = False
+    redis_ok = cache.ping()
+    try:
+        stats = get_stats()
+    except Exception:
+        stats = {"total_documents": 0, "total_chunks": 0, "total_feedback": 0}
+
+    healthy = qdrant_ok and redis_ok
+    payload = {
+        "status": "ok" if healthy else "degraded",
         "ai_provider": settings.ai_provider(),
-        "embedding_provider": "all-MiniLM-L6-v2 (local)",
-        "retrieval": "hybrid_bm25_semantic",
-        "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
-        "documents": s["total_documents"],
-        "chunks": s["total_chunks"],
-        "feedback": s["total_feedback"],
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "embedding_model": settings.EMBEDDING_MODEL,
+        "reranker_model": settings.RERANKER_MODEL,
+        "retrieval": "qdrant_dense_bm25_hybrid",
+        "qdrant": "ok" if qdrant_ok else "unavailable",
+        "redis": "ok" if redis_ok else "unavailable",
+        "dependencies": {
+            "qdrant": "ok" if qdrant_ok else "unavailable",
+            "redis": "ok" if redis_ok else "unavailable",
+        },
+        "documents": stats["total_documents"],
+        "chunks": stats["total_chunks"],
+        "feedback": stats["total_feedback"],
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+
+@app.get("/metrics")
+async def metrics():
+    records = tracer.read_traces()
+    summary = aggregate_metrics(records, cache.get_metrics())
+    summary["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return summary
+
+
+# ── Ingestion ──────────────────────────────────────────────────
 
 
 @app.post("/ingest/text")
 async def ingest_text(req: IngestRequest):
-    if not req.content.strip():
-        raise HTTPException(400, "Content cannot be empty")
-    chunks = chunk_text(req.content, req.doc_name, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+    workspace = _workspace(req.workspace_id)
+    try:
+        markdown, doc_id = parse_text(req.content, req.doc_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    store = get_store()
+    if store.get_document_hash(req.doc_name, workspace) == doc_id:
+        return _ingest_response(
+            doc_name=req.doc_name,
+            doc_id=doc_id,
+            workspace=workspace,
+            chunks=0,
+            idempotent=True,
+            size_bytes=len(req.content.encode("utf-8")),
+        )
+
+    chunks = chunk_markdown_document(
+        markdown,
+        req.doc_name,
+        max_chars=settings.MAX_CHARS,
+        overlap=settings.CHUNK_OVERLAP,
+        doc_id=doc_id,
+    )
     if not chunks:
         raise HTTPException(422, "No content could be extracted")
-    embs = await embed_texts([c.content for c in chunks])
-    store_chunks(chunks, embs)
-    return {"status": "success", "doc_name": req.doc_name, "chunks": len(chunks),
-            "message": f"'{req.doc_name}' indexed. Ready to answer questions about it."}
+
+    embeddings = await embed_texts([chunk.content for chunk in chunks])
+    stored = store.upsert_chunks(
+        chunks,
+        embeddings,
+        doc_id=doc_id,
+        filename=req.doc_name,
+        workspace_id=workspace,
+    )
+    cache.bump_corpus_version(workspace)
+    return _ingest_response(
+        doc_name=req.doc_name,
+        doc_id=doc_id,
+        workspace=workspace,
+        chunks=stored,
+        idempotent=False,
+        size_bytes=len(req.content.encode("utf-8")),
+    )
 
 
 @app.post("/ingest/file")
-async def ingest_file(file: UploadFile = File(...)):
-    fname = file.filename or "document"
-    ext   = Path(fname).suffix.lower()
-    if ext not in (".pdf", ".txt", ".md"):
-        raise HTTPException(400, f"Unsupported: {ext}. Use .pdf .txt .md")
-    content = await file.read()
-    if not content:
+async def ingest_file(
+    file: UploadFile = File(...),
+    workspace_id: Optional[str] = Form(None),
+):
+    workspace = _workspace(workspace_id)
+    filename = file.filename or "document"
+    data = await file.read()
+    if not data:
         raise HTTPException(400, "File is empty")
-    text = extract_text_from_pdf(content) if ext == ".pdf" else content.decode("utf-8", "ignore")
-    if not text.strip():
+
+    doc_id = sha256_bytes(data)
+    store = get_store()
+    existing_hash = store.get_document_hash(Path(filename).stem, workspace)
+    if existing_hash == doc_id:
+        return _ingest_response(
+            doc_name=Path(filename).stem,
+            doc_id=doc_id,
+            workspace=workspace,
+            chunks=0,
+            idempotent=True,
+            size_bytes=len(data),
+        )
+
+    try:
+        parsed = parse_document(filename, data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    chunks = chunk_markdown_document(
+        parsed.markdown,
+        parsed.doc_name,
+        max_chars=settings.MAX_CHARS,
+        overlap=settings.CHUNK_OVERLAP,
+        doc_id=parsed.doc_id,
+    )
+    if not chunks:
         raise HTTPException(422, "No text found in file")
-    doc_name = Path(fname).stem
-    chunks   = chunk_text(text, doc_name, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
-    embs     = await embed_texts([c.content for c in chunks])
-    store_chunks(chunks, embs)
-    return {"status": "success", "doc_name": doc_name,
-            "file_size": f"{len(content)/1024:.1f} KB", "chunks": len(chunks),
-            "message": f"'{doc_name}' indexed. Ready to query."}
+
+    embeddings = await embed_texts([chunk.content for chunk in chunks])
+    stored = store.upsert_chunks(
+        chunks,
+        embeddings,
+        doc_id=parsed.doc_id,
+        filename=parsed.doc_name,
+        workspace_id=workspace,
+    )
+    cache.bump_corpus_version(workspace)
+    return _ingest_response(
+        doc_name=parsed.doc_name,
+        doc_id=parsed.doc_id,
+        workspace=workspace,
+        chunks=stored,
+        idempotent=False,
+        size_bytes=parsed.size_bytes,
+    )
+
+
+# ── Chat ───────────────────────────────────────────────────────
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
-    """
-    Full pipeline:
-    1. Hybrid search (BM25 + semantic) → 20 candidates
-    2. Cross-encoder reranking → top 4
-    3. AI answers from top 4 only
-    4. Returns answer + sources + exact chunks used
-    """
     if not req.question.strip():
         raise HTTPException(400, "Question cannot be empty")
-    s = get_stats()
-    if s["total_chunks"] == 0:
-        raise HTTPException(400, "No documents indexed. Upload a document first via /ingest/file")
 
-    # Embed question
-    q_embs = await embed_texts([req.question])
-    q_vec  = q_embs[0]
+    started = time.perf_counter()
+    workspace = _workspace(req.workspace_id)
+    session = req.session_id or "default"
+    scope = session_signature(session) if session_turns(session) else ""
 
-    # Hybrid search
-    candidates = hybrid_search(
-        query=req.question, query_embedding=q_vec,
-        top_k=settings.INITIAL_TOP_K, doc_filter=req.doc_filter)
+    # Layer 2: final grounded response cache.
+    cached = cache.get_response(workspace, req.question, scope=scope)
+    if cached:
+        cache.record_hit()
+        total_ms = round((time.perf_counter() - started) * 1000, 2)
+        tracer.log(
+            {
+                "question": req.question,
+                "workspace_id": workspace,
+                "session_id": session,
+                "cache_hit": True,
+                "embed_ms": 0.0,
+                "qdrant_ms": 0.0,
+                "rerank_ms": 0.0,
+                "llm_ms": 0.0,
+                "total_ms": total_ms,
+                "top_rerank_score": float(cached.get("top_rerank_score", 0.0)),
+                "prompt_tokens": int(cached.get("prompt_tokens", 0)),
+                "completion_tokens": int(cached.get("completion_tokens", 0)),
+                "total_tokens": int(cached.get("prompt_tokens", 0))
+                + int(cached.get("completion_tokens", 0)),
+                "cost_usd": float(cached.get("cost_usd", 0.0)),
+                "status": cached.get("status", "ok"),
+                "candidates": int(cached.get("candidates", 0)),
+                "used_chunks": len(cached.get("used_chunks", [])),
+            }
+        )
+        return ChatResponse(
+            answer=cached.get("answer", NO_CONTEXT_ANSWER),
+            sources=cached.get("sources", []),
+            used_chunks=cached.get("used_chunks", []),
+            session_id=session,
+            turns=session_turns(session),
+            status=cached.get("status", "ok"),
+            cached=True,
+            top_rerank_score=float(cached.get("top_rerank_score", 0.0)),
+            latency_ms=total_ms,
+            cost_usd=float(cached.get("cost_usd", 0.0)),
+            prompt_tokens=int(cached.get("prompt_tokens", 0)),
+            completion_tokens=int(cached.get("completion_tokens", 0)),
+        )
 
-    if not candidates:
-        return ChatResponse(answer="I couldn't find relevant information in the documents.",
-                            sources=[], used_chunks=[], session_id=req.session_id or "default", turns=0)
+    cache.record_miss()
 
-    # Cross-encoder rerank
-    reranked = rerank(req.question, candidates, top_k=req.top_k)
+    # Layer 1: normalised query-embedding cache.
+    embed_started = time.perf_counter()
+    query_embedding = cache.get_query_embedding(workspace, req.question)
+    if query_embedding is None:
+        vectors = await embed_texts([req.question])
+        query_embedding = vectors[0]
+        cache.set_query_embedding(workspace, req.question, query_embedding)
+    embed_ms = (time.perf_counter() - embed_started) * 1000
 
-    # Generate answer
-    answer  = await generate_answer(req.question, reranked, req.session_id or "default")
-    sources = list(dict.fromkeys(r.doc_name for r in reranked))
+    try:
+        # Stage 1: Qdrant dense retrieval plus BM25 hybrid scoring.
+        qdrant_started = time.perf_counter()
+        candidates = get_store().hybrid_search(
+            query=req.question,
+            query_embedding=query_embedding,
+            top_k=settings.INITIAL_TOP_K,
+            workspace_id=workspace,
+            doc_filter=req.doc_filter,
+        )
+        qdrant_ms = (time.perf_counter() - qdrant_started) * 1000
 
-    used_chunks = [
-        {"chunk_id": c.chunk_id, "doc_name": c.doc_name, "content": c.content,
-         "semantic_score": c.semantic_score, "bm25_score": c.bm25_score,
-         "hybrid_score": c.hybrid_score, "rerank_score": c.rerank_score}
-        for c in reranked
-    ]
+        if not candidates:
+            response = _trace_no_context(
+                question=req.question,
+                workspace=workspace,
+                session=session,
+                started=started,
+                embed_ms=embed_ms,
+                qdrant_ms=qdrant_ms,
+                rerank_ms=0.0,
+                top_score=0.0,
+                candidates=0,
+                used_chunks=0,
+            )
+            cache.set_response(
+                workspace,
+                req.question,
+                {
+                    **response,
+                    "candidates": 0,
+                },
+                scope=scope,
+            )
+            return ChatResponse(**response)
 
-    return ChatResponse(answer=answer, sources=sources, used_chunks=used_chunks,
-                        session_id=req.session_id or "default",
-                        turns=session_turns(req.session_id or "default"))
+        # Stage 2: cross-encoder reranking + confidence guardrail.
+        rerank_started = time.perf_counter()
+        outcome = rerank_with_metadata(
+            req.question,
+            candidates,
+            top_k=max(1, min(req.top_k, settings.FINAL_TOP_K)),
+        )
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000
+
+        if outcome.used_cross_encoder and not is_confident(outcome.top_score):
+            response = _trace_no_context(
+                question=req.question,
+                workspace=workspace,
+                session=session,
+                started=started,
+                embed_ms=embed_ms,
+                qdrant_ms=qdrant_ms,
+                rerank_ms=rerank_ms,
+                top_score=outcome.top_score,
+                candidates=len(candidates),
+                used_chunks=0,
+            )
+            cache.set_response(
+                workspace,
+                req.question,
+                {**response, "candidates": len(candidates)},
+                scope=scope,
+            )
+            return ChatResponse(**response)
+
+        # Stage 3: grounded generation.
+        llm_started = time.perf_counter()
+        generation = await generate_answer_with_usage(
+            req.question,
+            outcome.results,
+            session,
+        )
+        llm_ms = (time.perf_counter() - llm_started) * 1000
+
+        sources = list(
+            dict.fromkeys(
+                chunk.filename or chunk.doc_name for chunk in outcome.results
+            )
+        )
+        used_chunks = _serialize_chunks(outcome.results)
+        total_ms = round((time.perf_counter() - started) * 1000, 2)
+
+        response_payload = {
+            "answer": generation.answer,
+            "sources": sources,
+            "used_chunks": used_chunks,
+            "session_id": session,
+            "turns": session_turns(session),
+            "status": generation.status,
+            "cached": False,
+            "top_rerank_score": round(outcome.top_score, 4),
+            "latency_ms": total_ms,
+            "cost_usd": generation.cost_usd,
+            "prompt_tokens": generation.prompt_tokens,
+            "completion_tokens": generation.completion_tokens,
+        }
+
+        cache.set_response(
+            workspace,
+            req.question,
+            {
+                **response_payload,
+                "candidates": len(candidates),
+            },
+            scope=scope,
+        )
+
+        tracer.log(
+            {
+                "question": req.question,
+                "workspace_id": workspace,
+                "session_id": session,
+                "cache_hit": False,
+                "embed_ms": round(embed_ms, 2),
+                "qdrant_ms": round(qdrant_ms, 2),
+                "rerank_ms": round(rerank_ms, 2),
+                "llm_ms": round(llm_ms, 2),
+                "total_ms": total_ms,
+                "top_rerank_score": response_payload["top_rerank_score"],
+                "prompt_tokens": generation.prompt_tokens,
+                "completion_tokens": generation.completion_tokens,
+                "total_tokens": generation.total_tokens,
+                "cost_usd": generation.cost_usd,
+                "status": generation.status,
+                "provider": generation.provider,
+                "model": generation.model,
+                "candidates": len(candidates),
+                "used_chunks": len(outcome.results),
+            }
+        )
+        return ChatResponse(**response_payload)
+
+    except Exception as exc:
+        logger.exception("Chat pipeline failed")
+        total_ms = round((time.perf_counter() - started) * 1000, 2)
+        tracer.log(
+            {
+                "question": req.question,
+                "workspace_id": workspace,
+                "session_id": session,
+                "cache_hit": False,
+                "embed_ms": round(embed_ms, 2),
+                "qdrant_ms": 0.0,
+                "rerank_ms": 0.0,
+                "llm_ms": 0.0,
+                "total_ms": total_ms,
+                "top_rerank_score": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+                "status": "error",
+                "error": str(exc),
+            }
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Retrieval service unavailable. Check Qdrant and Redis.",
+        ) from exc
+
+
+# ── Documents, feedback, sessions ──────────────────────────────
 
 
 @app.get("/documents")
-async def documents():
-    return {"documents": list_documents(), "stats": get_stats()}
+async def documents(workspace_id: Optional[str] = Query(None)):
+    workspace = _workspace(workspace_id)
+    return {
+        "documents": list_documents(workspace),
+        "stats": get_stats(workspace),
+    }
 
 
 @app.delete("/documents/{doc_name}")
-async def remove_doc(doc_name: str):
-    n = delete_document(doc_name)
-    if n == 0:
+async def remove_doc(
+    doc_name: str,
+    workspace_id: Optional[str] = Query(None),
+):
+    workspace = _workspace(workspace_id)
+    removed = get_store().delete_document(doc_name, workspace)
+    if removed == 0:
         raise HTTPException(404, f"'{doc_name}' not found")
-    return {"deleted": doc_name, "chunks_removed": n}
+    cache.bump_corpus_version(workspace)
+    return {
+        "deleted": doc_name,
+        "chunks_removed": removed,
+        "workspace_id": workspace,
+    }
 
 
 @app.post("/feedback")
@@ -194,40 +644,60 @@ async def clear(session_id: str):
     return {"cleared": session_id}
 
 
-# ── Dashboard ────────────────────────────────────────────────
+# ── Dashboard ──────────────────────────────────────────────────
+
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard():
-    s        = get_stats()
-    docs     = list_documents()
-    top_q    = get_top_questions(8)
+    stats = get_stats()
+    docs = list_documents()
+    top_questions = get_top_questions(8)
     provider = settings.ai_provider()
-    embed    = "all-MiniLM-L6-v2 (local, free)"
 
-    ai_ok    = provider != "none"
+    ai_ok = provider != "none"
     ai_color = "#0F6E56" if ai_ok else "#854F0B"
-    ai_bg    = "#E1F5EE" if ai_ok else "#FAEEDA"
-    ai_lbl   = f"✅ {provider.capitalize()}" if ai_ok else "⚠️ No AI key — set GROQ_API_KEY in .env"
+    ai_bg = "#E1F5EE" if ai_ok else "#FAEEDA"
+    ai_label = (
+        f"✅ {provider.capitalize()}"
+        if ai_ok
+        else "⚠️ No AI key — set GROQ_API_KEY in .env"
+    )
 
-    doc_rows = "".join([
-        f"<tr><td>{d['doc_name']}</td><td style='text-align:center'>{d['chunks']}</td>"
-        f"<td style='color:#64748b;font-size:12px'>{(d['added_at'] or '')[:16]}</td>"
-        f"<td><button class='del' onclick=\"delDoc('{d['doc_name']}')\">🗑 Remove</button></td></tr>"
-        for d in docs
-    ]) or "<tr><td colspan='4' style='text-align:center;color:#94a3b8;padding:20px'>No documents yet — upload one below</td></tr>"
+    doc_rows = "".join(
+        [
+            f"<tr><td>{doc['doc_name']}</td>"
+            f"<td style='text-align:center'>{doc['chunks']}</td>"
+            f"<td style='color:#64748b;font-size:12px'>{(doc['added_at'] or '')[:16]}</td>"
+            f"<td><button class='del' onclick=\"delDoc('{doc['doc_name']}')\">🗑 Remove</button></td></tr>"
+            for doc in docs
+        ]
+    ) or (
+        "<tr><td colspan='4' style='text-align:center;color:#94a3b8;padding:20px'>"
+        "No documents yet — upload one below</td></tr>"
+    )
 
-    q_rows = "".join([
-        f"<tr><td>{q['question'][:70]}</td><td style='text-align:center'>{q['count']}</td>"
-        f"<td style='text-align:center;color:#16a34a'>👍 {q['thumbs_up']}</td>"
-        f"<td style='text-align:center;color:#dc2626'>👎 {q['thumbs_down']}</td></tr>"
-        for q in top_q
-    ]) or "<tr><td colspan='4' style='text-align:center;color:#94a3b8;padding:20px'>No feedback yet</td></tr>"
+    question_rows = "".join(
+        [
+            f"<tr><td>{item['question'][:70]}</td>"
+            f"<td style='text-align:center'>{item['count']}</td>"
+            f"<td style='text-align:center;color:#16a34a'>👍 {item['thumbs_up']}</td>"
+            f"<td style='text-align:center;color:#dc2626'>👎 {item['thumbs_down']}</td></tr>"
+            for item in top_questions
+        ]
+    ) or (
+        "<tr><td colspan='4' style='text-align:center;color:#94a3b8;padding:20px'>"
+        "No feedback yet</td></tr>"
+    )
 
-    no_key_banner = "" if ai_ok else """
+    no_key_banner = (
+        ""
+        if ai_ok
+        else """
     <div style="background:#FAEEDA;border:1px solid #F0C4B4;border-radius:10px;padding:14px 18px;margin-bottom:20px;font-size:13px;color:#854F0B">
       ⚠️ <strong>No AI key configured.</strong> Add <code>GROQ_API_KEY=your_key</code> to your .env file.
-      Get a free key (no credit card) at <a href="https://console.groq.com" target="_blank" style="color:#854F0B">console.groq.com</a>
+      Get a free key at <a href="https://console.groq.com" target="_blank" style="color:#854F0B">console.groq.com</a>
     </div>"""
+    )
 
     return f"""<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -275,25 +745,24 @@ code{{background:#f1f5f9;padding:1px 6px;border-radius:4px;font-size:12px}}
 
 <div style="margin-bottom:28px">
   <h1>🧠 {settings.APP_TITLE}</h1>
-  <p class="sub">Upload your SOPs, policies, manuals and FAQs — your team asks questions, AI answers instantly.</p>
+  <p class="sub">Upload SOPs, policies, manuals and FAQs — ask questions and get grounded answers with citations.</p>
   <div class="badges">
-    <span class="badge" style="color:{ai_color};background:{ai_bg}">{ai_lbl}</span>
-    <span class="badge" style="color:#185FA5;background:#eff6ff">Embeddings: {embed}</span>
+    <span class="badge" style="color:{ai_color};background:{ai_bg}">{ai_label}</span>
+    <span class="badge" style="color:#185FA5;background:#eff6ff">Embeddings: {settings.EMBEDDING_MODEL}</span>
     <span class="badge" style="color:#854F0B;background:#FAEEDA">Reranker: cross-encoder</span>
-    <span class="badge" style="color:#0F5C47;background:#E1F5EE">Hybrid BM25 + Semantic</span>
+    <span class="badge" style="color:#0F5C47;background:#E1F5EE">Qdrant Hybrid + Redis Cache</span>
   </div>
 </div>
 
 {no_key_banner}
 
 <div class="stats">
-  <div class="stat"><div class="stat-n">{s['total_documents']}</div><div class="stat-l">Documents</div></div>
-  <div class="stat"><div class="stat-n">{s['total_chunks']}</div><div class="stat-l">Knowledge Chunks</div></div>
-  <div class="stat"><div class="stat-n">{s['total_feedback']}</div><div class="stat-l">Feedback Given</div></div>
+  <div class="stat"><div class="stat-n">{stats['total_documents']}</div><div class="stat-l">Documents</div></div>
+  <div class="stat"><div class="stat-n">{stats['total_chunks']}</div><div class="stat-l">Knowledge Chunks</div></div>
+  <div class="stat"><div class="stat-n">{stats['total_feedback']}</div><div class="stat-l">Feedback Given</div></div>
   <div class="stat"><div class="stat-n">{'✅' if ai_ok else '❌'}</div><div class="stat-l">AI Connected</div></div>
 </div>
 
-<!-- Ask -->
 <div class="card">
   <h2>💬 Ask a Question</h2>
   <div class="row">
@@ -303,38 +772,35 @@ code{{background:#f1f5f9;padding:1px 6px;border-radius:4px;font-size:12px}}
   <div id="answer-area"></div>
 </div>
 
-<!-- Upload -->
 <div class="card">
   <h2>📄 Upload Document</h2>
   <div class="upload-zone" onclick="document.getElementById('fi').click()">
     <div style="font-size:28px;margin-bottom:6px">📁</div>
     <span style="color:#2563eb;font-weight:500">Click to upload PDF, TXT, or MD</span>
-    <p style="color:#94a3b8;font-size:13px;margin-top:4px">Drag and drop supported</p>
+    <p style="color:#94a3b8;font-size:13px;margin-top:4px">SHA-256 deduplication is automatic</p>
     <input type="file" id="fi" accept=".pdf,.txt,.md" style="display:none" onchange="upload(this)">
   </div>
   <div class="msg" id="umsg"></div>
   <div style="margin-top:16px">
-    <p style="font-size:13px;color:#64748b;margin-bottom:8px">Or paste text directly:</p>
+    <p style="font-size:13px;color:#64748b;margin-bottom:8px">Or paste Markdown/text directly:</p>
     <textarea id="tc" placeholder="Paste your document content here..." style="height:90px;resize:vertical;width:100%"></textarea>
     <div class="row" style="margin-top:8px">
-      <input type="text" id="dn" placeholder="Document name (e.g. refund-policy)">
+      <input type="text" id="dn" placeholder="Document name (e.g. leave-policy)">
       <button class="btn btn-sm" onclick="ingestText()">Add Text</button>
     </div>
   </div>
 </div>
 
-<!-- Documents -->
 <div class="card">
   <h2>📚 Knowledge Base</h2>
   <table><thead><tr><th>Document</th><th style="text-align:center">Chunks</th><th>Added</th><th></th></tr></thead>
   <tbody>{doc_rows}</tbody></table>
 </div>
 
-<!-- Top questions -->
 <div class="card">
   <h2>🔥 Most Asked Questions</h2>
   <table><thead><tr><th>Question</th><th style="text-align:center">Times Asked</th><th style="text-align:center">👍</th><th style="text-align:center">👎</th></tr></thead>
-  <tbody>{q_rows}</tbody></table>
+  <tbody>{question_rows}</tbody></table>
 </div>
 
 </div>
@@ -347,33 +813,43 @@ async function ask() {{
   if (!q) return;
   lastQ = q;
   const area = document.getElementById('answer-area');
-  area.innerHTML = '<div class="loading">🔍 Searching documents with hybrid BM25 + semantic search, then reranking with cross-encoder...</div>';
+  area.innerHTML = '<div class="loading">🔍 Embedding query → Qdrant hybrid retrieval → cross-encoder reranking...</div>';
 
   try {{
-    const r    = await fetch('/chat', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{question:q,session_id:'web'}})}});
-    const data = await r.json();
+    const response = await fetch('/chat', {{
+      method:'POST',
+      headers:{{'Content-Type':'application/json'}},
+      body:JSON.stringify({{question:q,session_id:'web'}})
+    }});
+    const data = await response.json();
 
-    if (!r.ok) {{
+    if (!response.ok) {{
       area.innerHTML = `<div class="answer-box" style="display:block;background:#fef2f2;border-color:#fecaca">❌ ${{data.detail}}</div>`;
       return;
     }}
 
     lastA = data.answer;
-    const sources = data.sources.length ? `<div class="sources">📄 <strong>Sources:</strong> ${{data.sources.join(', ')}}</div>` : '';
-
-    const chunkHtml = data.used_chunks.map((c,i) => `
+    const sources = data.sources.length
+      ? `<div class="sources">📄 <strong>Sources:</strong> ${{data.sources.join(', ')}}</div>`
+      : '';
+    const chunkHtml = data.used_chunks.map((chunk, index) => `
       <div class="chunk">
         <div class="chunk-top">
-          <span>📄 ${{c.doc_name}} — Chunk ${{i+1}}</span>
-          <span style="color:#2563eb">Rerank: ${{c.rerank_score.toFixed(3)}}</span>
+          <span>📄 ${{chunk.filename || chunk.doc_name}} — Chunk ${{index + 1}}</span>
+          <span style="color:#2563eb">Rerank: ${{Number(chunk.rerank_score).toFixed(3)}}</span>
         </div>
-        <div class="chunk-scores">Semantic: ${{c.semantic_score.toFixed(3)}} | BM25: ${{c.bm25_score.toFixed(3)}} | Hybrid: ${{c.hybrid_score.toFixed(3)}}</div>
-        <div class="chunk-text">${{c.content.slice(0,200)}}...</div>
+        <div class="chunk-scores">
+          Section: ${{chunk.section_path || '—'}} |
+          Semantic: ${{Number(chunk.semantic_score).toFixed(3)}} |
+          BM25: ${{Number(chunk.bm25_score).toFixed(3)}} |
+          Hybrid: ${{Number(chunk.hybrid_score).toFixed(3)}}
+        </div>
+        <div class="chunk-text">${{chunk.content.slice(0, 240)}}...</div>
       </div>`).join('');
 
     area.innerHTML = `
       <div class="answer-box" style="display:block">
-        ${{data.answer.replace(/\\n/g,'<br>')}}
+        ${{data.answer.replace(/\\n/g, '<br>')}}
         ${{sources}}
         <div class="fb-row">
           <span style="font-size:12px;color:#64748b">Was this helpful?</span>
@@ -383,51 +859,72 @@ async function ask() {{
         </div>
       </div>
       <div class="pipeline-trace">
-        🔬 <strong>Pipeline:</strong> Retrieved ${{data.used_chunks.length > 0 ? 20 : 0}} candidates → Cross-encoder reranked to ${{data.used_chunks.length}} | AI: {provider} | Method: hybrid_bm25_semantic
+        🔬 <strong>Pipeline:</strong> status=${{data.status}} |
+        top_rerank=${{Number(data.top_rerank_score).toFixed(3)}} |
+        cached=${{data.cached}} | latency=${{data.latency_ms}}ms |
+        cost=$${{Number(data.cost_usd).toFixed(6)}}
       </div>
       <div class="chunks-area">
         <h2 style="margin-top:16px;margin-bottom:10px">📑 Chunks Passed to AI</h2>
         ${{chunkHtml}}
       </div>`;
-  }} catch(e) {{
+  }} catch (error) {{
     area.innerHTML = '<div class="answer-box" style="display:block;background:#fef2f2;border-color:#fecaca">❌ Request failed. Is the server running?</div>';
   }}
 }}
 
-async function fb(t) {{
-  await fetch('/feedback', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{question:lastQ,answer:lastA,thumbs:t}})}});
-  document.getElementById('fbm').textContent = t==='up' ? '✅ Thanks!' : '✅ Noted, we\'ll improve.';
+async function fb(thumbs) {{
+  await fetch('/feedback', {{
+    method:'POST',
+    headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify({{question:lastQ,answer:lastA,thumbs}})
+  }});
+  document.getElementById('fbm').textContent = thumbs === 'up' ? '✅ Thanks!' : '✅ Noted.';
 }}
 
 async function upload(input) {{
-  const f = input.files[0]; if (!f) return;
-  const msg = document.getElementById('umsg');
-  msg.style.color='#64748b'; msg.textContent=`⏳ Uploading ${{f.name}}...`;
-  const fd = new FormData(); fd.append('file', f);
-  const r  = await fetch('/ingest/file', {{method:'POST',body:fd}});
-  const d  = await r.json();
-  msg.style.color = r.ok ? '#16a34a' : '#dc2626';
-  msg.textContent = r.ok ? `✅ ${{d.message}} (${{d.chunks}} chunks created)` : `❌ ${{d.detail}}`;
-  if (r.ok) setTimeout(() => location.reload(), 1500);
+  const file = input.files[0];
+  if (!file) return;
+  const message = document.getElementById('umsg');
+  message.style.color = '#64748b';
+  message.textContent = `⏳ Uploading ${{file.name}}...`;
+  const form = new FormData();
+  form.append('file', file);
+  const response = await fetch('/ingest/file', {{method:'POST', body:form}});
+  const data = await response.json();
+  message.style.color = response.ok ? '#16a34a' : '#dc2626';
+  message.textContent = response.ok
+    ? `✅ ${{data.message}} (${{data.chunks}} chunks)`
+    : `❌ ${{data.detail}}`;
+  if (response.ok) setTimeout(() => location.reload(), 1500);
 }}
 
 async function ingestText() {{
-  const c = document.getElementById('tc').value.trim();
-  const n = document.getElementById('dn').value.trim();
-  if (!c || !n) {{ alert('Please add both text and a document name'); return; }}
-  const msg = document.getElementById('umsg');
-  msg.style.color='#64748b'; msg.textContent='⏳ Processing text...';
-  const r = await fetch('/ingest/text', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{content:c,doc_name:n}})}});
-  const d = await r.json();
-  msg.style.color = r.ok ? '#16a34a' : '#dc2626';
-  msg.textContent = r.ok ? `✅ ${{d.message}}` : `❌ ${{d.detail}}`;
-  if (r.ok) {{ document.getElementById('tc').value=''; document.getElementById('dn').value=''; setTimeout(()=>location.reload(),1500); }}
+  const content = document.getElementById('tc').value.trim();
+  const name = document.getElementById('dn').value.trim();
+  if (!content || !name) {{ alert('Please add both text and a document name'); return; }}
+  const message = document.getElementById('umsg');
+  message.style.color = '#64748b';
+  message.textContent = '⏳ Processing text...';
+  const response = await fetch('/ingest/text', {{
+    method:'POST',
+    headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify({{content, doc_name:name}})
+  }});
+  const data = await response.json();
+  message.style.color = response.ok ? '#16a34a' : '#dc2626';
+  message.textContent = response.ok ? `✅ ${{data.message}}` : `❌ ${{data.detail}}`;
+  if (response.ok) {{
+    document.getElementById('tc').value = '';
+    document.getElementById('dn').value = '';
+    setTimeout(() => location.reload(), 1500);
+  }}
 }}
 
 async function delDoc(name) {{
-  if (!confirm(`Remove '${{name}}' from the knowledge base? This cannot be undone.`)) return;
-  const r = await fetch('/documents/'+encodeURIComponent(name), {{method:'DELETE'}});
-  if (r.ok) location.reload();
+  if (!confirm(`Remove '${{name}}' from the knowledge base?`)) return;
+  const response = await fetch('/documents/' + encodeURIComponent(name), {{method:'DELETE'}});
+  if (response.ok) location.reload();
   else alert('Failed to delete document');
 }}
 </script></body></html>"""
